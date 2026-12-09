@@ -1,0 +1,185 @@
+{
+  "constraint_exclusion": {
+    "default": "partition",
+    "type": "enum",
+    "values": [
+      "partition",
+      "on",
+      "off"
+    ]
+  },
+  "cpu_index_tuple_cost": {
+    "default": "0.005",
+    "type": "float",
+    "min": 0.0,
+    "max": 4.0
+  },
+  "cpu_operator_cost": {
+    "default": "0.0025",
+    "type": "float",
+    "min": 0.0,
+    "max": 4.0
+  },
+  "cpu_tuple_cost": {
+    "default": "0.01",
+    "type": "float",
+    "min": 0.0,
+    "max": 4.0
+  },
+  "effective_cache_size": {
+    "default": "4194304",
+    "type": "int",
+    "min": 8,
+    "max": 50331648
+  },
+  "effective_io_concurrency": {
+    "default": "1",
+    "type": "int",
+    "min": 0,
+    "max": 512
+  },
+  "from_collapse_limit": {
+    "default": "8",
+    "type": "int",
+    "min": 1,
+    "max": 50
+  },
+  "geqo": {
+    "default": "on",
+    "type": "bool",
+    "min": "off",
+    "max": "on"
+  },
+  "geqo_effort": {
+    "default": "5",
+    "type": "int",
+    "min": 1,
+    "max": 10
+  },
+  "geqo_generations": {
+    "default": "0",
+    "type": "int",
+    "min": 0,
+    "max": 1000
+  },
+  "geqo_pool_size": {
+    "default": "0",
+    "type": "int",
+    "min": 0,
+    "max": 1000
+  },
+  "geqo_seed": {
+    "default": "0.0",
+    "type": "float",
+    "min": 0.0,
+    "max": 1.0
+  },
+  "geqo_selection_bias": {
+    "default": "2.0",
+    "type": "float",
+    "min": 1.5,
+    "max": 2.0
+  },
+  "geqo_threshold": {
+    "default": "12",
+    "type": "int",
+    "min": 2,
+    "max": 50
+  },
+  "hash_mem_multiplier": {
+    "default": "1.0",
+    "type": "float",
+    "min": 1.0,
+    "max": 50.0
+  },
+  "jit": {
+    "default": "on",
+    "type": "bool",
+    "min": "off",
+    "max": "on"
+  },
+  "jit_above_cost": {
+    "default": "100000.0",
+    "type": "float",
+    "min": -1.0,
+    "max": 1000000.0
+  },
+  "jit_inline_above_cost": {
+    "default": "500000.0",
+    "type": "float",
+    "min": -1.0,
+    "max": 5000000.0
+  },
+  "jit_optimize_above_cost": {
+    "default": "500000.0",
+    "type": "float",
+    "min": -1.0,
+    "max": 5000000.0
+  },
+  "jit_tuple_deforming": {
+    "default": "on",
+    "type": "bool",
+    "min": "off",
+    "max": "on"
+  },
+  "join_collapse_limit": {
+    "default": "8",
+    "type": "int",
+    "min": 1,
+    "max": 50
+  },
+  "max_parallel_workers": {
+    "default": "8",
+    "type": "int",
+    "min": 0,
+    "max": 128
+  },
+  "max_parallel_workers_per_gather": {
+    "default": "2",
+    "type": "int",
+    "min": 0,
+    "max": 64
+  },
+  "min_parallel_index_scan_size": {
+    "default": "512",
+    "type": "int",
+    "min": 0,
+    "max": 65536
+  },
+  "min_parallel_table_scan_size": {
+    "default": "8192",
+    "type": "int",
+    "min": 0,
+    "max": 1048576
+  },
+  "parallel_leader_participation": {
+    "default": "on",
+    "type": "bool",
+    "min": "off",
+    "max": "on"
+  },
+  "parallel_setup_cost": {
+    "default": "1000.0",
+    "type": "float",
+    "min": 0.0,
+    "max": 2500.0
+  },
+  "parallel_tuple_cost": {
+    "default": "0.1",
+    "type": "float",
+    "min": 0.0,
+    "max": 4.0
+  },
+  "random_page_cost": {
+    "default": "4.0",
+    "type": "float",
+    "min": 1.0,
+    "max": 8.0
+  },
+  "work_mem": {
+    "default": "4096",
+    "type": "int",
+    "min": 64,
+    "max": 36792
+  }
+}

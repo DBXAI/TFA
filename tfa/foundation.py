@@ -241,7 +241,7 @@ def predict_base(history_features, history_times_ms, query_features, *, checkpoi
 
 
 def predict_base_oof(features, times_ms, *, fold_ids=None, checkpoint=None, device=None,
-                     allow_auto_download=False, query_batch_size=192, estimator_options=None):
+                     allow_auto_download=False, query_batch_size=192, estimator_options=None, on_fold=None):
     """Predict each training fold from the other folds with the original eight views."""
     _validate_batch_size(query_batch_size)
     history, times = _history_inputs(features, times_ms)
@@ -260,7 +260,7 @@ def predict_base_oof(features, times_ms, *, fold_ids=None, checkpoint=None, devi
         raise ValueError("Expected at least two nonnegative fold IDs")
 
     quantiles = np.empty((len(history), ALPHAS.size), dtype=np.float64)
-    for fold in folds:
+    for index, fold in enumerate(folds, start=1):
         held = fold_ids == fold
         model, backend = _fit_model(
             history[~held], times[~held], checkpoint=checkpoint, device=device, allow_auto_download=allow_auto_download,
@@ -268,5 +268,7 @@ def predict_base_oof(features, times_ms, *, fold_ids=None, checkpoint=None, devi
         )
         quantiles[held] = _predict_quantiles(model, history[held], query_batch_size)
         del model
+        if on_fold is not None:
+            on_fold(index, len(folds))
     features = summary_features(quantiles)
     return BasePrediction(features[:, 0], quantiles, features, backend)

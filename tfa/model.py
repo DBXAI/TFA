@@ -45,8 +45,13 @@ def _cosh_objective(prediction, dataset):
     return np.sinh(error), np.cosh(error)
 
 
-def fit_correction(data, metadata, model_dir, output, callback=None):
-    """Fit the correction on training queries using out-of-fold features."""
+def _validation_q_error(residual, dataset):
+    error = np.exp(np.abs(residual - dataset.get_label()))
+    return "mean_q_error", float(error.mean()), False
+
+
+def fit_correction(data, metadata, model_dir, output, callback=None, *, validation=None):
+    """Fit on out-of-fold features and use the validation split to select the iteration."""
     features = design_matrix(data, operator_matrix(data, metadata, model_dir, out_of_fold=True))
     log_actual_ms = _log_actual(data, len(features))
     columns = np.flatnonzero(np.ptp(features, axis=0) > 0)
@@ -54,14 +59,26 @@ def fit_correction(data, metadata, model_dir, output, callback=None):
         raise ValueError("Correction training requires at least one varying feature.")
     settings = dict(
         objective=_cosh_objective, metric="None", learning_rate=0.03, num_leaves=31,
-        min_data_in_leaf=50, num_threads=8, seed=13, deterministic=True, force_col_wise=True,
+        min_data_in_leaf=min(50, max(1, len(features) // 4)), num_threads=8, seed=13,
+        deterministic=True, force_col_wise=True, feature_pre_filter=False,
         feature_fraction=1.0, bagging_fraction=1.0, bagging_freq=0, boost_from_average=False,
         verbosity=-1,
     )
     target = log_actual_ms - features[:, data["query_features"].shape[1]]
     training = lgb.Dataset(np.ascontiguousarray(features[:, columns]), label=target)
-    callbacks = [callback] if callback is not None else None
-    model = lgb.train(settings, training, num_boost_round=CORRECTION_ROUNDS, callbacks=callbacks)
+    callbacks = [callback] if callback is not None else []
+    train_options = {}
+    if validation is not None:
+        validation_features = design_matrix(validation, operator_matrix(validation, metadata, model_dir))
+        validation_target = _log_actual(validation, len(validation_features)) - validation["base_features"][:, 0]
+        validation_set = lgb.Dataset(
+            np.ascontiguousarray(validation_features[:, columns]), label=validation_target, reference=training,
+        )
+        train_options.update(valid_sets=[validation_set], valid_names=["validation"], feval=_validation_q_error)
+        callbacks.append(lgb.early_stopping(stopping_rounds=20, verbose=False))
+
+    model = lgb.train(settings, training, num_boost_round=CORRECTION_ROUNDS,
+                      callbacks=callbacks, **train_options)
     output = Path(output)
     model.save_model(str(output / "correction.txt"))
     return columns.tolist()

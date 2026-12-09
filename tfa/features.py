@@ -179,11 +179,15 @@ def encode_query(plan, config, feature_schema, query_schema):
     vocab = feature_schema["train_fitted_vocab"]
     names = feature_schema["node_feature_names"]
     enums = query_schema["config_enums"]
-    config_features = [
-        float(config[key]) if isinstance(config[key], (int, float))
-        else float(enums[key].get(str(config[key]), 0))
-        for key in query_schema["config_fields"]
-    ]
+    config_fields = query_schema["config_fields"]
+    missing = set(config_fields).difference(config)
+    if missing:
+        raise ValueError(f"Missing session parameters: {', '.join(sorted(missing))}")
+    config_features = []
+    for key in config_fields:
+        value = config[key]
+        encoded = value if isinstance(value, (int, float)) else enums[key].get(str(value), 0)
+        config_features.append(float(encoded))
     summaries = {kind: np.zeros(5, dtype=np.float64) for kind in query_schema["operator_types"]}
     sort_budget = float(config["work_mem"]) * 1024
     hash_budget = sort_budget * float(config["hash_mem_multiplier"])

@@ -8,6 +8,11 @@ import numpy as np
 _ANCESTORS = ("Limit", "Materialize", "Memoize", "Nested Loop", "One-Time Filter")
 _STOP_OPERATORS = {"Gather", "Gather Merge", "Limit"}
 
+# These positions are used only when reading previously encoded node arrays.
+_LEGACY_NODE_WIDTH = 123
+_COMPACT_LOCAL_NODE_WIDTH = 87
+_LEGACY_UNUSED_NODE_COLUMNS = (61, *range(64, 83), 94, 106, 108)
+
 
 def _restore_rows(log_residual, plan_rows):
     return np.expm1(np.maximum(np.log1p(plan_rows) + log_residual, 0.0))
@@ -25,6 +30,10 @@ def predict_nodes(node_features, plan_rows, model_dir, metadata, *, native=False
     plan_rows = np.asarray(plan_rows, dtype=np.float64)
     if node_features.ndim != 2 or plan_rows.shape != (len(node_features),):
         raise ValueError("Node features and planner row estimates must align.")
+
+    local_names = metadata.get("feature_schema", {}).get("node_feature_names", ())
+    if node_features.shape[1] == _LEGACY_NODE_WIDTH and len(local_names) == _COMPACT_LOCAL_NODE_WIDTH:
+        node_features = np.delete(node_features, _LEGACY_UNUSED_NODE_COLUMNS, axis=1)
 
     def predict(kind):
         columns = metadata["node_columns"][kind]

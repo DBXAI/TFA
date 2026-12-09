@@ -1,231 +1,290 @@
-"""Evaluate Table 1, refit the TFA correction, and predict query execution times."""
+"""Prepare PostgreSQL datasets, train TFA, and evaluate or predict query times."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import csv
 from functools import lru_cache
 import json
 from pathlib import Path
 
-import numpy as np
-from tqdm import tqdm
-
-from tfa.model import CORRECTION_ROUNDS, fit_correction, operator_matrix, predict_log_ms, q_error
-
 
 ROOT = Path(__file__).resolve().parent
+DATASETS = ROOT / "data" / "dataset"
+SAVED_MODELS = ROOT / "saved_models"
 WORKLOADS = {"job": "JOB", "ceb": "CEB", "tpch": "TPC-H", "tpcds": "TPC-DS"}
+SPLIT_EXTENSIONS = (".jsonl.gz", ".jsonl", ".json.gz", ".json")
+COLUMNS = ("Median", "P90", "P95", "P99", "Mean", "Max")
 
 
 @lru_cache(maxsize=1)
 def read_query_schema():
-    return json.loads((ROOT / "models" / "query_schema.json").read_text())
+    return json.loads((ROOT / "tfa" / "query_schema.json").read_text(encoding="utf-8"))
 
 
-def read_arrays(path, *, workload=None):
-    with np.load(path, allow_pickle=False) as archive:
-        arrays = dict(archive)
-    features = arrays["query_features"]
-    width = len(read_query_schema()["columns"])
-    if features.ndim == 2 and features.shape[1] == width:
-        return arrays
-    if workload is not None and features.ndim == 2:
-        active, reference = legacy_query_layout(workload)
-        if features.shape[1] == len(active):
-            aligned = np.broadcast_to(reference, (len(features), width)).copy()
-            aligned[:, active] = features
-            arrays["query_features"] = aligned
-            return arrays
-    raise ValueError(f"Expected {width} query features per row in {path}.")
+def workload_name(value):
+    if value in ("", ".", "..") or Path(value).name != value:
+        raise argparse.ArgumentTypeError("Use a workload name without directory components.")
+    return value
 
 
-@lru_cache(maxsize=len(WORKLOADS))
-def legacy_query_layout(workload):
-    """Recover pre-277 column positions and constants from the training context."""
-    features = read_arrays(ROOT / "data" / workload / "train.npz")["query_features"]
-    return np.flatnonzero(np.ptp(features, axis=0) > 0), features[0].copy()
+def selected_workloads(args):
+    return (args.workload,) if args.workload else WORKLOADS
 
 
-def read_metadata(model_dir, correction_dir=None):
-    metadata_path = model_dir / "metadata.json"
-    metadata = json.loads(metadata_path.read_text())
-    if correction_dir is not None:
-        columns = json.loads((correction_dir / "columns.json").read_text())
-        width = len(read_query_schema()["columns"])
-        if isinstance(columns, list):
-            active, _ = legacy_query_layout(model_dir.name)
-            previous = np.asarray(columns, dtype=np.int64)
-            query_columns = previous < len(active)
-            aligned = previous + width - len(active)
-            aligned[query_columns] = active[previous[query_columns]]
-            columns = {"query_width": width, "columns": aligned.tolist()}
-        if columns["query_width"] != width:
-            raise ValueError("The fitted residual model uses an incompatible query layout.")
-        metadata["correction_columns"] = columns["columns"]
-    return metadata
+def split_file(dataset, workload, split, *, single=False):
+    directories = [dataset / workload]
+    if single:
+        directories.append(dataset)
+    for folder in directories:
+        for extension in SPLIT_EXTENSIONS:
+            path = folder / f"{split}{extension}"
+            if path.is_file():
+                return path
+    raise FileNotFoundError(
+        f"No {split} JSONL or JSON file for {workload} under {dataset}."
+    )
 
 
-def read_plans(path, metadata):
-    """Encode EXPLAIN plans and their PostgreSQL settings from JSON records."""
-    from tfa.features import encode_query
-
-    query_schema = read_query_schema()
-    ids, records = [], []
-    node_offset = 0
-    with path.open() as source:
-        lines = (source.read(),) if path.suffix == ".json" else source
-        for line_number, line in enumerate(lines, 1):
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line)
-                encoded = encode_query(
-                    record["plan"], record["config"], metadata["feature_schema"], query_schema,
-                )
-                ids.append(str(record["qid"]))
-            except (AttributeError, KeyError, TypeError, ValueError) as error:
-                raise ValueError(f"Invalid plan record at line {line_number}: {error}") from error
-            parent = encoded["parent"]
-            parent[parent >= 0] += node_offset
-            node_offset += len(parent)
-            records.append(encoded)
-    if not records:
-        raise ValueError("The plan file is empty.")
-
-    result = {name: np.concatenate([record[name] for record in records]) for name in records[0]
-              if name != "query_features"}
-    result["query_features"] = np.stack([record["query_features"] for record in records])
-    result["qid"] = np.asarray(ids)
-    return result
+def workload_model(models, workload, *, single=False):
+    path = models / workload
+    if single and not (path / "metadata.json").is_file() and (models / "metadata.json").is_file():
+        path = models
+    return path
 
 
-def evaluate(args):
-    results = []
-    workloads = (args.workload,) if args.workload else WORKLOADS
-    for workload in tqdm(workloads, desc="Evaluating Table 1", unit="workload", disable=None):
-        model_dir = ROOT / "models" / workload
-        correction_dir = args.correction / workload if args.correction else None
-        data = read_arrays(ROOT / "data" / workload / "test.npz")
-        prediction = predict_log_ms(data, read_metadata(model_dir, correction_dir), model_dir, correction_dir)
-        cohort = data["table1"]
-        results.append((WORKLOADS[workload], int(cohort.sum()), q_error(data, prediction, cohort)))
+def progress_records(path, label, *, labeled):
+    from tqdm import tqdm
 
-    headers = ("Median", "P90", "P95", "P99", "Mean", "Max")
-    print(f"{'Workload':<12} {'Queries':>7}" + "".join(f"{name:>9}" for name in headers))
+    from tfa.dataset import read_records
+
+    return tqdm(read_records(path, labeled=labeled), desc=label, unit="query",
+                disable=None, dynamic_ncols=True)
+
+
+def load_split(path, label, metadata):
+    from tfa.dataset import encode_records
+
+    return encode_records(
+        progress_records(path, label, labeled=True), metadata["feature_schema"], read_query_schema(),
+    )
+
+
+def scoring_context(args, workload, directory, metadata, *, history=None, heldout_ids=()):
+    from tfa.foundation import fit_base
+    from tfa.training import CONTEXT_FILE, fit_workload_base
+
+    options = model_options(args)
+    if (directory / CONTEXT_FILE).is_file():
+        foundation = fit_workload_base(directory, **options, heldout_ids=heldout_ids)
+    else:
+        if history is None:
+            training_path = split_file(args.dataset, workload, "train", single=bool(args.workload))
+            history = load_split(training_path, f"{workload} training context", metadata)
+        foundation = fit_base(
+            history["query_features"], history["actual_ms"], checkpoint=args.checkpoint,
+            device=args.device, allow_auto_download=args.checkpoint is None,
+            query_batch_size=512 if args.batch else 192,
+        )
+    return foundation
+
+
+def model_options(args):
+    return {"checkpoint": args.checkpoint, "device": args.device, "batch": args.batch}
+
+
+def check_splits(paths):
+    from tfa.dataset import read_records
+
+    previous = set()
+    for path in paths:
+        ids = set()
+        for row in read_records(path, labeled=True):
+            qid = row["qid"]
+            if qid in ids:
+                raise ValueError(f"Duplicate query ID {qid!r} in {path}.")
+            ids.add(qid)
+        if not ids:
+            raise ValueError(f"No successful measured queries in {path}.")
+        overlap = previous.intersection(ids)
+        if overlap:
+            sample = min(overlap)
+            raise ValueError(f"Query {sample!r} appears in more than one split ({path}).")
+        previous.update(ids)
+
+
+def print_scores(results):
+    print(f"{'Workload':<12} {'Queries':>7}" + "".join(f"{name:>9}" for name in COLUMNS))
     print("-" * 74)
-    for workload, queries, metrics in results:
-        print(f"{workload:<12} {queries:>7}" + "".join(f"{value:>9.3f}" for value in metrics))
+    for workload, count, metrics in results:
+        name = WORKLOADS.get(workload, workload)
+        print(f"{name:<12} {count:>7}" + "".join(f"{metric:>9.3f}" for metric in metrics))
 
 
 def train(args):
-    workloads = (args.workload,) if args.workload else WORKLOADS
-    outputs = [(workload, args.output / workload) for workload in workloads]
-    for _, output in outputs:
-        if output.exists():
-            raise FileExistsError(f"Choose a new output directory. Already exists: {output}")
-    with tqdm(total=CORRECTION_ROUNDS * len(outputs), desc="Fitting corrections", unit="round", disable=None) as progress:
-        def advance(_):
-            progress.update()
+    from tfa.training import METRIC_NAMES, train_workload
 
-        for workload, output in outputs:
-            progress.set_postfix_str(WORKLOADS[workload])
-            model_dir = ROOT / "models" / workload
-            data = read_arrays(ROOT / "data" / workload / "train.npz")
-            output.mkdir(parents=True)
-            try:
-                columns = fit_correction(data, read_metadata(model_dir), model_dir, output, advance)
-                layout = {"query_width": data["query_features"].shape[1], "columns": columns}
-                (output / "columns.json").write_text(json.dumps(layout) + "\n")
-            except Exception:
-                (output / "correction.txt").unlink(missing_ok=True)
-                (output / "columns.json").unlink(missing_ok=True)
-                output.rmdir()
-                raise
-    print(f"Saved {len(outputs)} correction model(s) to {args.output}")
+    if args.output.resolve().is_relative_to(SAVED_MODELS.resolve()):
+        raise ValueError("Choose an output directory outside saved_models.")
+    single = bool(args.workload)
+    jobs = []
+    for workload in selected_workloads(args):
+        model_dir = args.output / workload
+        if model_dir.exists():
+            raise FileExistsError(f"Choose a new model directory. Already exists: {model_dir}")
+        train_path, val_path, test_path = [
+            split_file(args.dataset, workload, split, single=single)
+            for split in ("train", "val", "test")
+        ]
+        check_splits((train_path, val_path, test_path))
+        jobs.append((workload, model_dir, train_path, val_path))
+
+    schema = read_query_schema()
+    results = []
+    for workload, model_dir, train_path, val_path in jobs:
+        metadata = train_workload(
+            training_path=train_path, validation_path=val_path, model_dir=model_dir,
+            query_schema=schema, group_names=schema["groups_by_workload"].get(workload),
+            **model_options(args),
+        )
+        stats = metadata["validation"]
+        results.append((workload, stats["queries"], [stats["q_error"][key] for key in METRIC_NAMES]))
+        print(f"Saved {workload} models to {model_dir} ({stats['correction_rounds']} correction rounds).")
+    print("Validation Q-error")
+    print_scores(results)
+
+
+def evaluate(args):
+    import numpy as np
+
+    from tfa.model import q_error
+    from tfa.table1 import table1_scores
+
+    saved_root = SAVED_MODELS.resolve()
+    model_path = args.models.resolve()
+    bundled_models = model_path == saved_root or (
+        args.workload is not None and model_path == saved_root / args.workload
+    )
+    official = (
+        args.split == "test" and args.checkpoint is None
+        and bundled_models and args.dataset.resolve() == DATASETS.resolve()
+    )
+    results = []
+    single = bool(args.workload)
+    for workload in selected_workloads(args):
+        directory = workload_model(args.models, workload, single=single)
+        metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
+        path = split_file(args.dataset, workload, args.split, single=single)
+        if official:
+            records = progress_records(path, f"{workload} Table 1", labeled=True)
+            count, metrics = table1_scores(records, directory, metadata, read_query_schema())
+            results.append((workload, count, metrics))
+            continue
+
+        from tfa.training import CONTEXT_FILE, score_workload
+
+        data = load_split(path, f"{workload} {args.split}", metadata)
+        if args.split == "test" and set(data["qid"]).intersection(metadata.get("validation_qids", ())):
+            raise ValueError(f"{workload} validation and test query IDs overlap.")
+
+        history = None
+        if not (directory / CONTEXT_FILE).is_file():
+            training_path = split_file(args.dataset, workload, "train", single=single)
+            history = load_split(training_path, f"{workload} training context", metadata)
+            if len(np.intersect1d(history["qid"], data["qid"])):
+                raise ValueError(f"{workload} training and {args.split} query IDs overlap.")
+        foundation = scoring_context(args, workload, directory, metadata, history=history,
+                                     heldout_ids=data["qid"])
+        prediction = score_workload(data, directory, metadata, foundation=foundation, batch=args.batch)
+        count = len(data["qid"])
+        results.append((workload, count, q_error(data, prediction, np.ones(count, dtype=bool))))
+        del foundation
+    print("Table 1 Q-error" if official else f"{args.split.capitalize()} Q-error")
+    print_scores(results)
 
 
 def predict(args):
+    import numpy as np
+
+    from tfa.dataset import encode_records
+    from tfa.training import score_workload
+
     if args.output.exists():
         raise FileExistsError(f"Choose a new prediction file. Already exists: {args.output}")
-    model_dir = ROOT / "models" / args.workload
-    correction_dir = args.correction / args.workload if args.correction else None
-    metadata = read_metadata(model_dir, correction_dir)
-    data = (
-        read_plans(args.input, metadata) if args.input.suffix in (".json", ".jsonl")
-        else read_arrays(args.input, workload=args.workload)
+    directory = workload_model(args.models, args.workload, single=True)
+    metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
+    input_path = args.input
+    if not input_path.exists() and input_path.parts[:1] == ("examples",):
+        input_path = ROOT / "data" / input_path
+    data = encode_records(
+        progress_records(input_path, "Encoding queries", labeled=False),
+        metadata["feature_schema"], read_query_schema(),
     )
-    if not len(data["qid"]):
-        raise ValueError("No queries to predict.")
-    operators = None
-    quantiles = None
-    if args.checkpoint is not None or "base_features" not in data:
-        from tfa.foundation import fit_base
-
-        training = read_arrays(ROOT / "data" / args.workload / "train.npz")
-        print("Preparing TabICLv2", flush=True)
-        foundation = fit_base(training["query_features"], training["actual_ms"],
-                              checkpoint=args.checkpoint, device=args.device,
-                              allow_auto_download=args.checkpoint is None,
-                              query_batch_size=512 if args.batch else 192)
-        gpu = foundation.backend == "cuda-fp8"
-        step = 512 if args.batch and gpu else 192
-        blocks = range(0, len(data["qid"]), step)
-        progress = tqdm(blocks, desc=f"Predicting · {foundation.backend}", unit="batch", disable=None)
-        features = data["query_features"]
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            if gpu:
-                pending = worker.submit(operator_matrix, data, metadata, model_dir, native=True)
-                quantiles = np.concatenate([
-                    foundation.predict_quantiles(features[start:start + step], batch_cuda=args.batch)
-                    for start in progress
-                ])
-                operators = pending.result()
-            else:
-                data["base_features"] = np.concatenate([
-                    foundation.predict(features[start:start + step]).features for start in progress
-                ])
-    if quantiles is None:
-        log_ms = predict_log_ms(data, metadata, model_dir, correction_dir)
-    else:
-        from tfa.acceleration.native import score_residual
-
-        log_ms = score_residual(
-            data["query_features"], quantiles, operators, metadata["correction_columns"],
-            (correction_dir or model_dir) / "correction.txt",
-        )
-    output = args.output
-    with output.open("x", newline="") as destination:
+    foundation = scoring_context(args, args.workload, directory, metadata)
+    log_ms = score_workload(data, directory, metadata, foundation=foundation, batch=args.batch)
+    with args.output.open("x", newline="", encoding="utf-8") as destination:
         writer = csv.writer(destination)
         writer.writerow(("query_id", "predicted_ms"))
-        writer.writerows(zip(data["qid"], np.exp(log_ms)))
-    print(f"Saved {len(log_ms):,} predictions to {output}")
+        writer.writerows(zip(data["qid"], np.exp(log_ms), strict=True))
+    print(f"Saved {len(log_ms):,} predictions to {args.output}")
+
+
+def prepare_dataset(args):
+    from data.prepare.prepare_data import prepare
+
+    prepare(args, ROOT)
+
+
+def add_model_options(parser, *, load_models=False, require_workload=False):
+    parser.add_argument("--dataset", type=Path, default=DATASETS,
+                        help="Root with workload folders containing train, val, and test JSONL or JSON.")
+    parser.add_argument("--workload", type=workload_name, required=require_workload,
+                        help="Workload folder name, such as job, ceb, tpch, or tpcds.")
+    if load_models:
+        parser.add_argument("--models", type=Path, default=SAVED_MODELS,
+                            help="Model directory produced by train; defaults to saved_models.")
+    parser.add_argument("--checkpoint", type=Path, help="Local pretrained TabICLv2 checkpoint.")
+    parser.add_argument("--device", default="auto", help="auto (default), cpu, cuda, or cuda:N.")
+    parser.add_argument("--batch", action="store_true", help="Use vectorized CUDA inference batches.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    score = commands.add_parser("evaluate", help="Report the Q-errors for the Table 1 cohorts.")
-    score.add_argument("--workload", choices=WORKLOADS)
-    score.add_argument("--correction", type=Path, help="Directory of separately fitted corrections.")
-    score.set_defaults(run=evaluate)
 
-    fit = commands.add_parser("train", help="Refit the correction using supplied OOF features.")
-    fit.add_argument("--workload", choices=WORKLOADS)
-    fit.add_argument("--output", required=True, type=Path)
+    prepare = commands.add_parser("prepare-data", help="Export collected pairs or prepare a new SQL pool.")
+    prepare.add_argument("--sql-dir", type=Path, help="Input SQL root; omit to export the collected dataset.")
+    prepare.add_argument("--output", required=True, type=Path, help="New dataset JSONL file.")
+    prepare.set_defaults(run=prepare_dataset)
+
+    fit = commands.add_parser(
+        "train", help="Fit all TFA components from raw training and validation records.",
+        epilog="Successful records need query_id, plan, config and runtime_ms. Training plans must also "
+               "contain the Actual Rows and Actual Loops reported by PostgreSQL EXPLAIN ANALYZE.",
+    )
+    add_model_options(fit)
+    fit.add_argument("--output", required=True, type=Path, help="Directory for the newly fitted workloads.")
     fit.set_defaults(run=train)
 
-    inference = commands.add_parser("predict", help="Predict query times in milliseconds.")
-    inference.add_argument("--workload", required=True, choices=WORKLOADS)
-    inference.add_argument("--input", required=True, type=Path, help="PostgreSQL plan .json/.jsonl or encoded .npz.")
-    inference.add_argument("--output", required=True, type=Path, help="New predictions .csv file.")
-    inference.add_argument("--correction", type=Path, help="Directory of separately fitted corrections.")
-    inference.add_argument("--checkpoint", type=Path, help="Frozen TabICLv2 model for live base inference.")
-    inference.add_argument("--device", default="auto", help="auto (default), cpu, cuda, or cuda:N.")
-    inference.add_argument("--batch", action="store_true", help="Use vectorized CUDA batches of up to 512 queries.")
+    assess = commands.add_parser(
+        "evaluate", help="Score the saved Table 1 models or evaluate a newly fitted model.",
+        epilog="With the bundled models and dataset, evaluate uses the original Table 1 cohort and "
+               "archived base predictions. Selecting another model directory or checkpoint recomputes "
+               "base predictions on the chosen split.",
+    )
+    add_model_options(assess, load_models=True)
+    assess.add_argument("--split", choices=("test", "val"), default="test")
+    assess.set_defaults(run=evaluate)
+
+    inference = commands.add_parser("predict", help="Predict query times from PostgreSQL plans and settings.")
+    add_model_options(inference, load_models=True, require_workload=True)
+    inference.add_argument("--input", required=True, type=Path, help="PostgreSQL plan JSON or JSONL, optionally gzip.")
+    inference.add_argument("--output", required=True, type=Path, help="New predictions CSV file.")
     inference.set_defaults(run=predict)
 
     args = parser.parse_args()
     try:
+        checkpoint = getattr(args, "checkpoint", None)
+        if checkpoint is not None and not checkpoint.is_file():
+            raise FileNotFoundError(f"Checkpoint does not exist: {checkpoint}")
         args.run(args)
     except (ImportError, KeyError, OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"Error: {error}\n")

@@ -14,40 +14,63 @@ GPU inference requires an NVIDIA GPU with compute capability 8.9 or later, a dri
 
 ## Run
 
+### Predict Query Execution Time
+
+```bash
+python run.py predict --workload tpch \
+    --input data/examples/tpch_query.json --output predictions.csv
+```
+
+The command predicts execution times from PostgreSQL plans and session settings. It reports the predictions in milliseconds.
+
+TFA downloads the PTFM checkpoint on first use. Pass `--checkpoint` to use a local copy.
+
+### Train and Test a Model
+
+Train and test a new model on the bundled JOB dataset.
+
+```bash
+python run.py train --workload job --output fitted
+python run.py evaluate --workload job --models fitted
+```
+
+The training command fits the operator and residual models and uses the validation split for model selection. The evaluation command loads the models from `fitted/` and reports Q-error on the test split.
+
+For your own workload, organize the training, validation, and test splits under `my_data/my_workload/`, following the layout in `data/dataset/`. Use PostgreSQL execution plans with runtime statistics, session settings, and measured execution times.
+
+```bash
+python run.py train --dataset my_data --workload my_workload --output fitted_custom
+python run.py evaluate --dataset my_data --workload my_workload --models fitted_custom
+```
+
+Both commands use the same dataset and workload. The second command tests the newly trained models saved in `fitted_custom/`.
+
+### Prepare a Dataset
+
+```bash
+python run.py prepare-data --output collected_pairs.jsonl
+python run.py prepare-data --sql-dir input_sql --output new_pairs.jsonl
+```
+
+The first command exports the collected SQL and configuration assignments. The second assigns configurations and splits to a new pool of runnable SQL queries. Run those queries in PostgreSQL to collect plans and execution times before training.
+
 ### Evaluate Prediction Accuracy
 
 ```bash
 python run.py evaluate
 ```
 
-The command reports test-set Q-error for JOB, CEB, TPC-H, and TPC-DS using the supplied base and operator predictions.
-
-### Predict Query Execution Time
-
-```bash
-python run.py predict --workload tpch \
-    --input examples/tpch_query.json --output predictions.csv
-```
-
-Each input record contains a query ID (`qid`), a physical plan (`plan`) from PostgreSQL `EXPLAIN (FORMAT JSON)`, and a session configuration (`config`). Provide `work_mem` in kB. Use JSONL for multiple queries. The output CSV reports predicted execution times in milliseconds.
-
-TFA downloads the PTFM checkpoint on first use. Pass `--checkpoint` to use a local copy. TFA uses CUDA when a supported GPU is available and otherwise runs on CPU. Use `--batch` for CUDA batches of up to 512 queries.
-
-### Train the Residual Model
-
-```bash
-python run.py train --workload job --output fitted
-```
-
-The command trains the LightGBM residual model using the supplied out-of-fold (OOF) base and operator predictions.
+The command evaluates the trained models supplied in `saved_models/`.
 
 ## Code Structure
 
 ```text
-run.py             Evaluation, prediction, and residual model training
-tfa/               Query representation and prediction models
-tfa/acceleration/  Inference optimizations
-data/              Encoded training and test sets
-models/            Trained models and feature schemas
-examples/          Example physical plan and session configuration
+run.py                   Dataset preparation, training, evaluation, and prediction
+tfa/                     Query representation and prediction models
+tfa/acceleration/        Inference optimizations
+data/prepare/            Dataset preparation code and configuration ranges
+data/sql/                JOB and CEB queries, and TPC-H and TPC-DS query templates
+data/dataset/            Collected training, validation, and test data
+data/examples/           Example physical plan and session configuration
+saved_models/            Trained models and evaluation inputs
 ```
